@@ -1,0 +1,206 @@
+diff --git a/fix.go b/fix.go
+index 08d5b7b..4375542 100644
+--- a/fix.go
++++ b/fix.go
+@@ -2,6 +2,7 @@ package main
+ 
+ import (
+ 	"bufio"
++	"context"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+@@ -36,6 +37,15 @@ func reportOnly(path string) error {
+ // renames it over the original only after a complete, flushed write, so an
+ // interrupted run never leaves a half-written transcript.
+ func RedactFile(path string) (int, error) {
++	return RedactFileContext(context.Background(), path)
++}
++
++// RedactFileContext rewrites path unless ctx is cancelled before the atomic
++// replacement. Any temporary output is removed on cancellation.
++func RedactFileContext(ctx context.Context, path string) (int, error) {
++	if err := ctx.Err(); err != nil {
++		return 0, err
++	}
+ 	if err := reportOnly(path); err != nil {
+ 		return 0, err
+ 	}
+@@ -74,7 +84,7 @@ func RedactFile(path string) (int, error) {
+ 	if err != nil {
+ 		return fail(err)
+ 	}
+-	n, err := redactRecords(r.Reader, out)
++	n, err := redactRecordsContext(ctx, r.Reader, out)
+ 	if err != nil {
+ 		return fail(err)
+ 	}
+@@ -90,6 +100,9 @@ func RedactFile(path string) (int, error) {
+ 	if err := tmp.Sync(); err != nil {
+ 		return fail(err)
+ 	}
++	if err := ctx.Err(); err != nil {
++		return fail(err)
++	}
+ 	in.Close()
+ 	if err := tmp.Close(); err != nil {
+ 		os.Remove(tmp.Name())
+@@ -97,6 +110,10 @@ func RedactFile(path string) (int, error) {
+ 	}
+ 	os.Chmod(tmp.Name(), info.Mode().Perm())
+ 	os.Chtimes(tmp.Name(), time.Time{}, info.ModTime()) // agents clean up old sessions by age
++	if err := ctx.Err(); err != nil {
++		os.Remove(tmp.Name())
++		return 0, err
++	}
+ 	if err := replaceUnchanged(tmp.Name(), path, info); err != nil {
+ 		os.Remove(tmp.Name())
+ 		return 0, fmt.Errorf("replace %s: %w", path, err)
+@@ -109,6 +126,10 @@ func RedactFile(path string) (int, error) {
+ // replacement span. cursor is how many bytes of the pending record an earlier
+ // replacement across the previous boundary already covered.
+ func redactRecords(r *bufio.Reader, w io.Writer) (int, error) {
++	return redactRecordsContext(context.Background(), r, w)
++}
++
++func redactRecordsContext(ctx context.Context, r *bufio.Reader, w io.Writer) (int, error) {
+ 	var (
+ 		pending    []byte
+ 		own, ord   []Finding
+@@ -142,7 +163,13 @@ func redactRecords(r *bufio.Reader, w io.Writer) (int, error) {
+ 		return skip, nil
+ 	}
+ 	for {
++		if err := ctx.Err(); err != nil {
++			return 0, err
++		}
+ 		line, rerr := readRecord(r)
++		if err := ctx.Err(); err != nil {
++			return 0, err
++		}
+ 		lineOwn, lineOrd := recordFindings(line)
+ 		if !hasPending {
+ 			pending, own, ord, cursor, hasPending = line, lineOwn, lineOrd, 0, true
+diff --git a/main.go b/main.go
+index 45e6d1c..d5e8d44 100644
+--- a/main.go
++++ b/main.go
+@@ -5,14 +5,17 @@
+ package main
+ 
+ import (
++	"context"
+ 	"encoding/json"
+ 	"flag"
+ 	"fmt"
+ 	"io"
+ 	"os"
++	"os/signal"
+ 	"runtime/debug"
+ 	"sort"
+ 	"strings"
++	"syscall"
+ 	"time"
+ )
+ 
+@@ -225,10 +228,16 @@ What to do:
+ }
+ 
+ func runFix(home string, extra []string, wsl, yes, force bool) int {
+-	return runFixTo(home, extra, wsl, yes, force, os.Stdin, os.Stdout, os.Stderr)
++	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
++	defer stop()
++	return runFixContext(ctx, home, extra, wsl, yes, force, os.Stdin, os.Stdout, os.Stderr)
+ }
+ 
+ func runFixTo(home string, extra []string, wsl, yes, force bool, stdin io.Reader, stdout, stderr io.Writer) int {
++	return runFixContext(context.Background(), home, extra, wsl, yes, force, stdin, stdout, stderr)
++}
++
++func runFixContext(ctx context.Context, home string, extra []string, wsl, yes, force bool, stdin io.Reader, stdout, stderr io.Writer) int {
+ 	r := scanAll(home, extra, wsl)
+ 	leaks, readErrs := r.Leaks, r.ReadErrs
+ 	printReadErrors(stderr, home, readErrs)
+@@ -280,19 +289,29 @@ func runFixTo(home string, extra []string, wsl, yes, force bool, stdin io.Reader
+ 	sort.Strings(list)
+ 	total, skipped, failed := 0, 0, 0
+ 	for _, f := range list {
++		if ctx.Err() != nil {
++			break
++		}
+ 		if !force && recentlyWritten(f, now) {
+ 			fmt.Fprintf(stdout, "  skipped (in use?) %s\n", shortPath(home, f))
+ 			skipped++
+ 			continue
+ 		}
+-		n, err := RedactFile(f)
++		n, err := RedactFileContext(ctx, f)
+ 		if err != nil {
++			if ctx.Err() != nil {
++				break
++			}
+ 			fmt.Fprintf(stderr, "  failed %s: %v\n", shortPath(home, f), err)
+ 			failed++
+ 			continue
+ 		}
+ 		total += n
+ 	}
++	if ctx.Err() != nil {
++		fmt.Fprintf(stdout, "Stopped after redacting %d occurrence(s).", total)
++		return 2
++	}
+ 	fmt.Fprintf(stdout, "✓ Redacted %d occurrence(s).", total)
+ 	if skipped > 0 {
+ 		fmt.Fprintf(stdout, " Skipped %d file(s) written in the last 2 minutes: close the agent and run again, or use --force.", skipped)
+diff --git a/serve.go b/serve.go
+index 2ba8ebd..f005127 100644
+--- a/serve.go
++++ b/serve.go
+@@ -3,6 +3,7 @@
+ package main
+ 
+ import (
++	"context"
+ 	"crypto/rand"
+ 	"crypto/subtle"
+ 	_ "embed"
+@@ -11,9 +12,12 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/http"
++	"os"
+ 	"os/exec"
++	"os/signal"
+ 	"runtime"
+ 	"sync"
++	"syscall"
+ 	"time"
+ )
+ 
+@@ -65,7 +69,16 @@ func runServe(home string, extra []string, wsl bool, addr string, open bool) int
+ 	if open {
+ 		openBrowser(url)
+ 	}
+-	if err := http.Serve(ln, s.routes()); err != nil {
++	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
++	defer stop()
++	httpServer := &http.Server{Handler: s.routes()}
++	go func() {
++		<-ctx.Done()
++		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer cancel()
++		_ = httpServer.Shutdown(shutdownCtx)
++	}()
++	if err := httpServer.Serve(ln); err != nil && err != http.ErrServerClosed {
+ 		fatal(err)
+ 	}
+ 	return 0
+@@ -192,7 +205,7 @@ func (s *server) handleFix(w http.ResponseWriter, r *http.Request) {
+ 			out.Skipped = append(out.Skipped, shortPath(s.home, f))
+ 			continue
+ 		}
+-		n, err := RedactFile(f)
++		n, err := RedactFileContext(r.Context(), f)
+ 		if err != nil {
+ 			out.Failed = append(out.Failed, shortPath(s.home, f)+": "+err.Error())
+ 			continue
